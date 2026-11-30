@@ -594,6 +594,8 @@ def _cards_like(game: Game, spells: list[Card], name: str) -> list[Card] | None:
 def spells_to_cast(game: Game, spells: list[Card], cfg: Config) -> list[Card]:
     """The spell cards to use: all of them, only the Bat Spells, or the
     Bat Spells and Earthquakes (see :func:`quake_cards` for which those are).
+    Skeleton Spells are not Bat Spells: they require "all", like other
+    generic combat spells. Deployment support never broadens this filter.
     Never the Invisibility Spells: spread round the base they hide nothing
     (a hero walk casts its own on the walker)."""
     if not spells:
@@ -833,6 +835,91 @@ SPELL_BURST = 11  # taps in one go when a spell card's count can't be read
 SPELL_GAP = 0.06  # human-like: about this long between one spell and the next (else as quick as it goes)
 
 
+class FarmingSpells:
+    """Finite support budgets shared across actual troop deployment fronts.
+
+    Only filtered, visible cards belong here. No troop movement is inferred:
+    a group means inputs whose troop card changed, not tracked units.
+    """
+
+    def __init__(self, game: Game, cfg: Config, spells: list[Card], quakes: list[Card],
+                 counts: dict[Card, int | None], aim: Callable[[list[Point]], Point]):
+        self.game, self.cfg, self.quakes, self.aim = game, cfg, quakes, aim
+        self.pending: dict[Card, list[int]] = {}
+        self.served: dict[Card, set[str]] = {}
+        for card in spells:
+            count = counts.get(card)
+            if card in quakes:
+                per = cfg.attack.quakes_per_spot
+                groups = QUAKE_SPOTS if count is None else max(1, count // per + (2 * (count % per) >= per))
+                self.pending[card] = [per] * (groups - 1) + [per if count is None else count - per * (groups - 1)]
+            else:
+                self.pending[card] = [1] * (count or SPELL_BURST)
+            self.served[card] = set()
+
+    def group(self, side: str, batch: list[Point], points: DeployPoints, *, finish: bool = False) -> None:
+        game, cfg = self.game, self.cfg
+        spot = self.aim(batch)
+        for card, pending in self.pending.items():
+            if finish and card not in self.quakes:
+                # Attempted budgets are not depletion proof. Preserve the
+                # existing bounded unspent-card recovery at this front.
+                if not armybar.is_spent(game.refresh(), card, cfg.bar):
+                    deploy_card(game, card, itertools.repeat(spot), cfg)
+                pending.clear()
+                continue
+            if not pending or (not finish and side in self.served[card]):
+                continue
+            if armybar.is_spent(game.refresh(), card, cfg.bar):
+                pending.clear()
+                continue
+            # Reserve a share for each still usable front. Quakes stay in
+            # wall-opening packs (11 by 4: 4, 4, 3), not single weak casts.
+            fronts = max(1, len(set(points.live) - self.served[card]))
+            groups = len(pending) if finish else math.ceil(len(pending) / fronts)
+            self.served[card].add(side)
+            for _ in range(groups):
+                taps = pending.pop(0)
+                count = read_count(game, card, cfg)
+                if count is not None:
+                    taps = min(taps, count)
+                # Generic spells can share one burst per front; quakes need
+                # individual pack checks and their existing bounded top-ups.
+                if card not in self.quakes:
+                    taps += sum(pending[:groups - 1])
+                    del pending[:groups - 1]
+                    taps = min(taps, count) if count is not None else taps
+                game.tap(*card.center)
+                _wait(game, cfg, 0.1, SETTLE)
+                game.tap_many([spot] * taps, jitter=3,
+                              pause=QUAKE_GAP if card in self.quakes else _burst(game, cfg, taps, SPELL_GAP))
+                _wait(game, cfg, 0.3, SETTLE)
+                if card in self.quakes and count is not None:
+                    _top_up_quakes(game, card, spot, count - taps, taps, cfg)
+                elif count is not None:
+                    # Retry only a proven shortfall of this front's share.
+                    # Unread counts spend their budget once, never twice.
+                    target, missing = count - taps, taps
+                    for _ in range(2):
+                        if armybar.is_spent(game.refresh(), card, cfg.bar):
+                            break
+                        now = _settled_count(game, card, cfg)
+                        if now is None or now <= target:
+                            break
+                        missing = min(missing, now - target)
+                        game.tap(*card.center)
+                        _wait(game, cfg, 0.1, SETTLE)
+                        game.tap_many([spot] * missing, jitter=3,
+                                      pause=_burst(game, cfg, missing, SPELL_GAP))
+                        _wait(game, cfg, 0.3, SETTLE)
+                log.info("Support spells: %d tap(s) at %s ahead of the %s deployment group", taps, spot, side)
+                if armybar.is_spent(game.refresh(), card, cfg.bar):
+                    pending.clear()
+                    break
+                if card not in self.quakes:
+                    break
+
+
 def cast_together(game: Game, card: Card, spot: Point, count: int | None, cfg: Config) -> None:
     """Every spell on ``card`` at once, on one spot: one burst of as many
     taps as the card holds, then more only if some are left."""
@@ -925,11 +1012,12 @@ MAX_BATCHES = 60  # a card's batches at most, whatever its count
 
 
 Rescue = Callable[[], "tuple[Iterator[Point], Iterator[Point] | None] | None"]
+SupportGroup = Callable[[str, list[Point], DeployPoints], None]
 
 
 def deploy_card(game: Game, card: Card, points: Iterator[Point], cfg: Config,
                 fallback: Iterator[Point] | None = None, count: int | None = None,
-                rescue: Rescue | None = None) -> bool | None:
+                rescue: Rescue | None = None, on_group: SupportGroup | None = None) -> bool | None:
     """Select ``card`` and deploy until it greys out. True if it emptied,
     False if it was still deploying when its batches ran out, ``None`` if
     the game wouldn't take any more of it. If the game refuses ``points``,
@@ -937,6 +1025,8 @@ def deploy_card(game: Game, card: Card, points: Iterator[Point], cfg: Config,
     cards get more batches). ``rescue``: asked once, the first time a
     batch goes nowhere: new points and fallback points to carry on with
     (the view turned out zoomed in, and was zoomed out), or None.
+    ``on_group``: support after a troop batch shows progress, including the
+    final batch and held deployments; never called for a refused batch.
 
     A batch is never more taps than the card has units left (its count is
     read again after each one), so the last units don't come with spare
@@ -959,9 +1049,11 @@ def deploy_card(game: Game, card: Card, points: Iterator[Point], cfg: Config,
     for _ in range(batches):
         game.tap(*card.center)
         _wait(game, cfg, 0.15, SETTLE)
+        if on_group and card.kind == "troop":
+            before = game.refresh()  # compare selected cards, not selection highlights
         if (holding and left and left >= human.HOLD_FROM and game.hold_misses < HOLD_MISSES
                 and game.rng.random() < human.HOLD_SHARE):
-            now = hold_out(game, card, points, cfg, left)
+            now = hold_out(game, card, points, cfg, left, on_group)
             if now is None:
                 return True  # all of it went
             if now < left:
@@ -992,6 +1084,10 @@ def deploy_card(game: Game, card: Card, points: Iterator[Point], cfg: Config,
         if pick_reward(game):
             after = game.screen
         if armybar.is_spent(after, card, cfg.bar):
+            if on_group and card.kind == "troop" and side is not None:
+                points.landed(side)
+                points.went(side, batch, left or taps)
+                on_group(side, batch, points)
             return True
         # The count on the card changes as units go out; if it stays the
         # same, the game refused that side's points: the side is dropped,
@@ -1018,7 +1114,12 @@ def deploy_card(game: Game, card: Card, points: Iterator[Point], cfg: Config,
                 if points is spread_points:
                     spread_placed[side] = spread_placed.get(side, 0) + ((left - now) if now and left else taps)
             # Unread, it's at most the taps fewer (some may have been refused).
+            support_went = now < left if now is not None and left is not None else bool(went)
             left = now or (max(left - taps, 1) if left else None)
+            if on_group and card.kind == "troop" and side is not None and support_went:
+                on_group(side, batch, points)
+                # Spell selection and card animation are not troop progress.
+                after = game.refresh()
         elif side is not None and (points.redraw(side, after, cfg, game.deploy_trace) or points.refused(side)):
             continue  # before stays: nothing changed
         else:
@@ -1051,7 +1152,8 @@ ROUND_LANDED = 0.8  # a round-every-side burst with fewer of its taps landing: a
 HOLD_MISSES = 3  # holds in a session that dropped nothing before it goes back to taps for good
 
 
-def hold_out(game: Game, card: Card, points: DeployPoints, cfg: Config, left: int) -> int | None:
+def hold_out(game: Game, card: Card, points: DeployPoints, cfg: Config, left: int,
+             on_group: SupportGroup | None = None) -> int | None:
     """"Hold to deploy": stream some of a big card's units (it is selected)
     with one held finger: mostly sliding along a stretch of a side, now
     and then on one spot (always, where the device can't slide it), and
@@ -1085,6 +1187,10 @@ def hold_out(game: Game, card: Card, points: DeployPoints, cfg: Config, left: in
             # More went than the hold was for (the device held longer than asked, or the card reads as empty).
             log.info("Card at x=%d: held %d ms for %d of its %d (the hold took %.1f s); the card emptied",
                      card.left, ms, units, left, took)
+            if on_group:
+                points.landed(side)
+                points.went(side, path, left)
+                on_group(side, path, points)
             return None
         now = read_count(game, card, cfg)
         if not now:
@@ -1107,6 +1213,8 @@ def hold_out(game: Game, card: Card, points: DeployPoints, cfg: Config, left: in
         points.landed(side)
         points.went(side, path, left - now)
         points.dropped[side] = points.dropped.get(side, 0) + (left - now) - 1  # (take counted one)
+        if on_group:
+            on_group(side, path, points)
         left = now
     return left
 
@@ -1242,7 +1350,38 @@ def read_count(game: Game, card: Card, cfg: Config) -> int | None:
     return count if 0 < count <= 400 else None
 
 
-def deploy_taps(game: Game, card: Card, points: Iterator[Point], taps: int, cfg: Config) -> None:
+def deploy_taps(game: Game, card: Card, points: Iterator[Point], taps: int, cfg: Config,
+                on_group: SupportGroup | None = None) -> None:
+    if on_group and card.kind == "troop" and isinstance(points, DeployPoints):
+        # Earlier waves also support each side promptly, not only the last wave.
+        placed: dict[str, int] = {}
+        left = taps
+        while left > 0:
+            before = game.refresh()
+            count = read_count(game, card, cfg)
+            if armybar.is_spent(before, card, cfg.bar):
+                return
+            size = min(left, count or left, cfg.attack.taps_per_batch)
+            side, batch = (points.take_spread(size, left, placed) if points.even_spread else points.take(size))
+            game.tap(*card.center)
+            _wait(game, cfg, 0.15, SETTLE)
+            before = game.refresh()
+            game.tap_many(batch, jitter=3, pause=_burst(game, cfg, len(batch), cfg.attack.tap_delay), troop_deploy=True)
+            _wait(game, cfg, 0.3, SETTLE)
+            after = game.refresh()
+            now = read_count(game, card, cfg)
+            spent = armybar.is_spent(after, card, cfg.bar)
+            changed = now < count if now is not None and count is not None else armybar.card_changed(before, after, card)
+            if spent or changed:
+                went = min(len(batch), count - now) if count and now and now < count else len(batch)
+                placed[side] = placed.get(side, 0) + went
+                points.landed(side)
+                points.went(side, batch, went)
+                on_group(side, batch, points)
+            left -= len(batch)  # bounded even when every input is refused
+            if spent:
+                return
+        return
     game.tap(*card.center)
     _wait(game, cfg, 0.15, SETTLE)
     # (round the sides, a point each)
@@ -1954,6 +2093,8 @@ def _attack(game: Game, cfg: Config, target: Loot | None, room: dict[str, int] |
     singles_seen = placed_total = 0
     troops_seen = 0
     troops_out = False  # a troop card's units went (some or all)
+    timely_support = not (for_stars or war_map or league)
+    last_group: tuple[str, list[Point], DeployPoints] | None = None
     for page in range(BAR_PAGES):
         cards = _bar_cards(game, cfg)
         if not cards and page == 0:
@@ -1985,6 +2126,24 @@ def _attack(game: Game, cfg: Config, target: Loot | None, room: dict[str, int] |
                 singles_seen += 1
                 placed_total += went.fired  # (one still to fire is counted with the others, in ``here``)
 
+        def support_aim(batch: list[Point]) -> Point:
+            # Just inside the base, 30% inward from this deployment group.
+            # Resolve the current centre after any zoom rescue, never a stale one.
+            cx, cy = center or base_center(edges)
+            x = sum(p[0] for p in batch) / len(batch)
+            y = sum(p[1] for p in batch) / len(batch)
+            return round(x + (cx - x) * QUAKE_DEPTHS[0]), round(y + (cy - y) * QUAKE_DEPTHS[0])
+
+        support = FarmingSpells(game, cfg, spells, quakes, counts, support_aim) if timely_support else None
+        if support:
+            spells = []  # never cast these again through the late centre/ring path
+
+        def support_group(side: str, batch: list[Point], points: DeployPoints) -> None:
+            nonlocal last_group
+            last_group = side, batch, points
+            support.group(side, batch, points)
+
+        on_group = support_group if support else None
         here: list[Card] = []
         if ends and page == 0:
             here = open_funnel(game, cfg, ends, troops, singles, counts, edge_points)
@@ -2029,7 +2188,7 @@ def _attack(game: Game, cfg: Config, target: Loot | None, room: dict[str, int] |
             for card in troops:
                 if last:
                     went = deploy_card(game, card, edge_points, cfg, fixed_points, remaining.get(card),
-                                       rescue=rescue)
+                                       rescue=rescue, on_group=on_group)
                     troops_out = troops_out or went is not None
                     if went is False:
                         unfinished.append(card)
@@ -2039,7 +2198,7 @@ def _attack(game: Game, cfg: Config, target: Loot | None, room: dict[str, int] |
                 left = remaining.get(card)
                 share = (human.share(game.rng, left, waves - wave, _rhythm(cfg)) if left else
                          human.batch(game.rng, acfg.taps_per_batch, _rhythm(cfg)))
-                deploy_taps(game, card, edge_points, share, cfg)
+                deploy_taps(game, card, edge_points, share, cfg, on_group=on_group)
                 if left:
                     remaining[card] = left - share
             if not last:
@@ -2049,6 +2208,10 @@ def _attack(game: Game, cfg: Config, target: Loot | None, room: dict[str, int] |
             # The squad, its Totems, the other troops, then the heroes (4x once all is down).
             cast_spells()
             spells = []
+        if support and last_group:
+            # Refused/unvisited fronts must not leave their share until after
+            # heroes and retries. A spells-only bar page uses the last group.
+            support.group(*last_group, finish=True)
         rest = [c for c in singles if c not in here]
         own = warden_points(game, rest, edge_points)
         here += place_singles(game, rest, edge_points, cfg, fixed_points, own, quick=league)
@@ -2056,7 +2219,7 @@ def _attack(game: Game, cfg: Config, target: Loot | None, room: dict[str, int] |
             # Troops a card still holds: another go, now the others are down.
             if not armybar.is_spent(game.refresh(), card, cfg.bar):
                 log.info("Card at x=%d still has units; deploying the rest", card.left)
-                deploy_card(game, card, edge_points, cfg, fixed_points)
+                deploy_card(game, card, edge_points, cfg, fixed_points, on_group=on_group)
         if spells and focus and acfg.star_spell_delay > 0 and not spells_held:
             # The troops are walking in: the spells go once they're at it, not ahead of them.
             log.info("Spells: about %.0f s for the push to get going", acfg.star_spell_delay)
